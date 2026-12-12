@@ -3,6 +3,8 @@
 Je souhaite pouvoir lister toutes les Boites à Livres près de moi ou dans un périmètre donné.
 Il y a de nombreuses cartes en ligne, mais elles sont toutes incomplètes ; ce projet crée donc une **méta-base de données unifiée et dédupliquée** avec une visualisation cartographique interactive, dans le strict respect d'un usage équitable (*Fair-Use*) des serveurs tiers.
 
+![Aperçu de l'interface cartographique AllBAL](doc/assets/screenshot.png)
+
 ## Sources inventoriées et agrégées
 
 Voici les sites inventoriés pour constituer la méta-base coopérative :
