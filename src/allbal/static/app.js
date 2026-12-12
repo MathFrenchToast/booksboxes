@@ -144,7 +144,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!res.ok) return;
       const data = await res.json();
 
-      autocompleteList.innerHTML = "";
+      autocompleteList.textContent = "";
       if (!data.features || data.features.length === 0) {
         autocompleteList.style.display = "none";
         return;
@@ -153,10 +153,13 @@ document.addEventListener("DOMContentLoaded", () => {
       data.features.forEach((feat) => {
         const li = document.createElement("li");
         li.className = "autocomplete-item";
-        li.innerHTML = `
-          <span class="item-label">${escapeHtml(feat.properties.label)}</span>
-          <span class="item-context">${escapeHtml(feat.properties.context || "")}</span>
-        `;
+        const labelSpan = document.createElement("span");
+        labelSpan.className = "item-label";
+        labelSpan.textContent = feat.properties.label || "";
+        const ctxSpan = document.createElement("span");
+        ctxSpan.className = "item-context";
+        ctxSpan.textContent = feat.properties.context || "";
+        li.append(labelSpan, ctxSpan);
         li.addEventListener("click", () => {
           const [lon, lat] = feat.geometry.coordinates;
           addressInput.value = feat.properties.label;
@@ -252,12 +255,11 @@ document.addEventListener("DOMContentLoaded", () => {
     const hasPhoto = filterPhotoCheckbox.checked;
     const syncOnline = syncOnlineCheckbox.checked;
 
-    // Construction de l'URL
+    // Construction de l'URL de lecture (GET sans effets de bord)
     const params = new URLSearchParams({
       lat: lat.toString(),
       lon: lon.toString(),
       radius_km: state.currentRadiusKm.toString(),
-      sync: syncOnline ? "true" : "false",
       limit: "500",
     });
 
@@ -269,20 +271,50 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     try {
+      let syncedLive = false;
+      if (syncOnline) {
+        try {
+          const syncRes = await fetch("/api/sync-zone", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              lat,
+              lon,
+              radius_km: state.currentRadiusKm,
+            }),
+          });
+          if (syncRes.ok) {
+            const syncData = await syncRes.json();
+            syncedLive = Boolean(syncData.synced);
+          }
+        } catch (syncErr) {
+          console.warn("Synchronisation de zone ignorée :", syncErr);
+        }
+      }
+
       const res = await fetch(`/api/bookcases?${params.toString()}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (syncedLive) {
+        data.zone_cached = false;
+      }
 
       renderResults(data, locationLabel);
     } catch (err) {
       console.error("Erreur lors de la recherche :", err);
-      itemsContainer.innerHTML = `
-        <div class="empty-state">
-          <div class="empty-icon">⚠️</div>
-          <h3>Erreur de recherche</h3>
-          <p>Impossible de récupérer les boîtes à livres pour cette zone. Vérifiez que le serveur est bien démarré.</p>
-        </div>
-      `;
+      itemsContainer.textContent = "";
+      const emptyState = document.createElement("div");
+      emptyState.className = "empty-state";
+      const icon = document.createElement("div");
+      icon.className = "empty-icon";
+      icon.textContent = "⚠️";
+      const title = document.createElement("h3");
+      title.textContent = "Erreur de recherche";
+      const msg = document.createElement("p");
+      msg.textContent =
+        "Impossible de récupérer les boîtes à livres pour cette zone. Vérifiez que le serveur est bien démarré.";
+      emptyState.append(icon, title, msg);
+      itemsContainer.appendChild(emptyState);
       resultsCountEl.textContent = "Erreur de chargement";
     } finally {
       loadingSpinner.style.display = "none";
@@ -341,36 +373,43 @@ document.addEventListener("DOMContentLoaded", () => {
     setTimeout(invalidateMapSize, 100);
 
     // Vider le conteneur de liste
-    itemsContainer.innerHTML = "";
+    itemsContainer.textContent = "";
 
     if (items.length === 0) {
-      itemsContainer.innerHTML = `
-        <div class="empty-state">
-          <div class="empty-icon">🔍</div>
-          <h3>Aucune boîte trouvée</h3>
-          <p>Aucune boîte à livres dans ce rayon de ${radius_km} km. Essayez d'élargir le rayon à 20 ou 50 km, ou réactivez toutes les sources.</p>
-        </div>
-      `;
+      const emptyState = document.createElement("div");
+      emptyState.className = "empty-state";
+      const icon = document.createElement("div");
+      icon.className = "empty-icon";
+      icon.textContent = "🔍";
+      const title = document.createElement("h3");
+      title.textContent = "Aucune boîte trouvée";
+      const msg = document.createElement("p");
+      msg.textContent = `Aucune boîte à livres dans ce rayon de ${Number(radius_km)} km. Essayez d'élargir le rayon à 20 ou 50 km, ou réactivez toutes les sources.`;
+      emptyState.append(icon, title, msg);
+      itemsContainer.appendChild(emptyState);
       return;
     }
 
     // Création des marqueurs et des cartes
     items.forEach((item) => {
       const isMulti = item.source_count > 1;
+      const safeSourceCount = Number.isFinite(Number(item.source_count))
+        ? Number(item.source_count)
+        : 1;
 
       // Marqueur Leaflet personnalisé
       const markerIcon = L.divIcon({
         className: "custom-marker-wrapper",
-        html: `<div class="custom-pin ${isMulti ? "multi" : "single"}" title="${isMulti ? "Confirmée par " + item.source_count + " sources" : "Source unique"}">
-                <span>${isMulti ? "★" : "📖"}</span>
-               </div>`,
+        html: isMulti
+          ? '<div class="custom-pin multi" title="Confirmée par plusieurs sources"><span>★</span></div>'
+          : '<div class="custom-pin single" title="Source unique"><span>📖</span></div>',
         iconSize: [28, 28],
         iconAnchor: [14, 14],
         popupAnchor: [0, -14],
       });
 
       const marker = L.marker([item.lat, item.lon], { icon: markerIcon });
-      const popupContent = createPopupHtml(item);
+      const popupContent = createPopupElement(item, safeSourceCount);
       marker.bindPopup(popupContent, { maxWidth: 320 });
 
       markerClusterGroup.addLayer(marker);
@@ -398,51 +437,114 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // --- 7. Création du HTML Popup et Cartes ---
-  function createPopupHtml(item) {
-    const isMulti = item.source_count > 1;
-    const distanceFormatted = formatDistance(item.distance_m);
-    const sourcesBadges = (item.sources_list || [])
-      .map((s) => `<span class="source-badge badge-${escapeHtml(s)}">${escapeHtml(formatSourceName(s))}</span>`)
-      .join(" ");
+  // --- 7. Création DOM sécurisée des Popups et Cartes (zéro HTML inline / zéro onclick) ---
+  function appendSourceBadges(container, sourcesList) {
+    (sourcesList || []).forEach((s) => {
+      const badge = document.createElement("span");
+      const safeKey = String(s || "").replace(/[^a-z0-9_-]/gi, "");
+      badge.className = `source-badge badge-${safeKey}`;
+      badge.textContent = formatSourceName(s);
+      container.appendChild(badge);
+    });
+  }
 
+  function createPopupElement(item, safeSourceCount) {
+    const isMulti = safeSourceCount > 1;
+    const distanceFormatted = formatDistance(item.distance_m);
     const safePhotoUrl = sanitizeUrl(item.photo_url || "");
     const hasPhoto = Boolean(safePhotoUrl);
-    const photoUrl = safePhotoUrl;
-    const pageUrlEncoded = encodeURIComponent(sanitizeUrl(item.photo_source_url || item.source_url || ""));
-    const titleEncoded = encodeURIComponent(item.title || item.address || "");
-    const photoUrlEncoded = encodeURIComponent(photoUrl);
+    const safePageUrl = sanitizeUrl(item.photo_source_url || item.source_url || "");
+    const photoTitle = item.title || item.address || "";
 
-    const photoHtml = hasPhoto
-      ? `<div class="popup-photo-container" onclick="window.allbalOpenPhoto('${photoUrlEncoded}', '${titleEncoded}', '${pageUrlEncoded}')" title="Cliquer pour voir la photo en grand">
-           <img src="${escapeHtml(photoUrl)}" alt="Photo de ${escapeHtml(item.title || "boîte")}" class="popup-photo" loading="lazy" onerror="this.parentElement.style.display='none'" />
-           <div class="popup-photo-overlay">🔍 Agrandir</div>
-         </div>`
-      : "";
+    const root = document.createElement("div");
 
-    const descHtml = item.description ? `<p class="card-desc">${escapeHtml(item.description)}</p>` : "";
-    const statusHtml = item.status ? `<div style="font-size:0.75rem; color:#b45309; font-weight:600; margin:0.2rem 0;">État : ${escapeHtml(item.status)}</div>` : "";
+    const header = document.createElement("div");
+    header.className = "popup-header";
+    const titleEl = document.createElement("div");
+    titleEl.className = "popup-title";
+    titleEl.textContent = item.title || "Boîte à Livres";
+    const addrEl = document.createElement("div");
+    addrEl.className = "popup-address";
+    addrEl.textContent = [item.address, item.postcode, item.city].filter(Boolean).join(", ");
+    const distEl = document.createElement("span");
+    distEl.className = "popup-distance";
+    distEl.textContent = distanceFormatted;
+    header.append(titleEl, addrEl, distEl);
+    root.appendChild(header);
 
-    const navUrl = `https://www.google.com/maps/dir/?api=1&destination=${item.lat},${item.lon}`;
+    if (hasPhoto) {
+      const photoContainer = document.createElement("div");
+      photoContainer.className = "popup-photo-container";
+      photoContainer.title = "Cliquer pour voir la photo en grand";
+      photoContainer.addEventListener("click", () => {
+        openPhotoModal(safePhotoUrl, photoTitle, safePageUrl);
+      });
 
-    return `
-      <div class="popup-header">
-        <div class="popup-title">${escapeHtml(item.title || "Boîte à Livres")}</div>
-        <div class="popup-address">${escapeHtml([item.address, item.postcode, item.city].filter(Boolean).join(", "))}</div>
-        <span class="popup-distance">${distanceFormatted}</span>
-      </div>
-      ${photoHtml}
-      ${descHtml}
-      ${statusHtml}
-      <div class="popup-badges">
-        ${isMulti ? `<span class="multi-badge">★ Recoupée (${item.source_count} sources)</span>` : ""}
-        ${sourcesBadges}
-      </div>
-      <div class="popup-footer">
-        <a href="${navUrl}" target="_blank" rel="noopener noreferrer" class="btn-itinerary">🧭 Y aller</a>
-        ${hasPhoto ? `<button type="button" class="btn-photo-popup" onclick="window.allbalOpenPhoto('${photoUrlEncoded}', '${titleEncoded}', '${pageUrlEncoded}')">📷 Photo en grand</button>` : ""}
-      </div>
-    `;
+      const img = document.createElement("img");
+      img.src = safePhotoUrl;
+      img.alt = `Photo de ${item.title || "boîte"}`;
+      img.className = "popup-photo";
+      img.loading = "lazy";
+      img.addEventListener("error", () => {
+        photoContainer.style.display = "none";
+      });
+
+      const overlay = document.createElement("div");
+      overlay.className = "popup-photo-overlay";
+      overlay.textContent = "🔍 Agrandir";
+
+      photoContainer.append(img, overlay);
+      root.appendChild(photoContainer);
+    }
+
+    if (item.description) {
+      const desc = document.createElement("p");
+      desc.className = "card-desc";
+      desc.textContent = item.description;
+      root.appendChild(desc);
+    }
+
+    if (item.status) {
+      const status = document.createElement("div");
+      status.style.cssText = "font-size:0.75rem; color:#b45309; font-weight:600; margin:0.2rem 0;";
+      status.textContent = `État : ${item.status}`;
+      root.appendChild(status);
+    }
+
+    const badges = document.createElement("div");
+    badges.className = "popup-badges";
+    if (isMulti) {
+      const multi = document.createElement("span");
+      multi.className = "multi-badge";
+      multi.textContent = `★ Recoupée (${safeSourceCount} sources)`;
+      badges.appendChild(multi);
+    }
+    appendSourceBadges(badges, item.sources_list);
+    root.appendChild(badges);
+
+    const footer = document.createElement("div");
+    footer.className = "popup-footer";
+    const navLink = document.createElement("a");
+    navLink.href = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(String(item.lat))},${encodeURIComponent(String(item.lon))}`;
+    navLink.target = "_blank";
+    navLink.rel = "noopener noreferrer";
+    navLink.className = "btn-itinerary";
+    navLink.textContent = "🧭 Y aller";
+    footer.appendChild(navLink);
+
+    if (hasPhoto) {
+      const photoBtn = document.createElement("button");
+      photoBtn.type = "button";
+      photoBtn.className = "btn-photo-popup";
+      photoBtn.textContent = "📷 Photo en grand";
+      photoBtn.addEventListener("click", () => {
+        openPhotoModal(safePhotoUrl, photoTitle, safePageUrl);
+      });
+      footer.appendChild(photoBtn);
+    }
+    root.appendChild(footer);
+
+    return root;
   }
 
   function createCardElement(item) {
@@ -450,38 +552,75 @@ document.addEventListener("DOMContentLoaded", () => {
     card.className = "bookcase-card";
     card.id = `card-${item.id}`;
 
-    const isMulti = item.source_count > 1;
+    const safeSourceCount = Number.isFinite(Number(item.source_count))
+      ? Number(item.source_count)
+      : 1;
+    const isMulti = safeSourceCount > 1;
     const distanceFormatted = formatDistance(item.distance_m);
-    const sourcesBadges = (item.sources_list || [])
-      .map((s) => `<span class="source-badge badge-${escapeHtml(s)}">${escapeHtml(formatSourceName(s))}</span>`)
-      .join(" ");
-
     const safePhotoUrl = sanitizeUrl(item.photo_url || "");
-    const pageUrlEncoded = encodeURIComponent(sanitizeUrl(item.photo_source_url || item.source_url || ""));
-    const photoThumb = safePhotoUrl
-      ? `<img src="${escapeHtml(safePhotoUrl)}" alt="Miniature" class="card-thumbnail" title="Cliquer pour agrandir" loading="lazy" onerror="this.style.display='none'" onclick="event.stopPropagation(); window.allbalOpenPhoto('${encodeURIComponent(safePhotoUrl)}', '${encodeURIComponent(item.title || item.address || "")}', '${pageUrlEncoded}')" />`
-      : "";
+    const safePageUrl = sanitizeUrl(item.photo_source_url || item.source_url || "");
+    const photoTitle = item.title || item.address || "";
+    const addressLine =
+      [item.address, item.postcode, item.city].filter(Boolean).join(", ") ||
+      "Emplacement non précisé";
 
-    const addressLine = [item.address, item.postcode, item.city].filter(Boolean).join(", ") || "Emplacement non précisé";
-    const descLine = item.description ? `<div class="card-desc">${escapeHtml(item.description)}</div>` : "";
+    const top = document.createElement("div");
+    top.className = "card-top";
+    const titleEl = document.createElement("div");
+    titleEl.className = "card-title";
+    titleEl.textContent = item.title || "Boîte à Livres";
+    const distEl = document.createElement("span");
+    distEl.className = "card-distance";
+    distEl.textContent = distanceFormatted;
+    top.append(titleEl, distEl);
+    card.appendChild(top);
 
-    card.innerHTML = `
-      <div class="card-top">
-        <div class="card-title">${escapeHtml(item.title || "Boîte à Livres")}</div>
-        <span class="card-distance">${distanceFormatted}</span>
-      </div>
-      <div class="card-address">${escapeHtml(addressLine)}</div>
-      ${descLine}
-      <div class="card-bottom">
-        <div class="card-sources">
-          ${isMulti ? `<span class="multi-badge">★ ${item.source_count} sources</span>` : ""}
-          ${sourcesBadges}
-        </div>
-        <div class="card-actions">
-          ${photoThumb}
-        </div>
-      </div>
-    `;
+    const addrEl = document.createElement("div");
+    addrEl.className = "card-address";
+    addrEl.textContent = addressLine;
+    card.appendChild(addrEl);
+
+    if (item.description) {
+      const descEl = document.createElement("div");
+      descEl.className = "card-desc";
+      descEl.textContent = item.description;
+      card.appendChild(descEl);
+    }
+
+    const bottom = document.createElement("div");
+    bottom.className = "card-bottom";
+
+    const sourcesEl = document.createElement("div");
+    sourcesEl.className = "card-sources";
+    if (isMulti) {
+      const multi = document.createElement("span");
+      multi.className = "multi-badge";
+      multi.textContent = `★ ${safeSourceCount} sources`;
+      sourcesEl.appendChild(multi);
+    }
+    appendSourceBadges(sourcesEl, item.sources_list);
+
+    const actionsEl = document.createElement("div");
+    actionsEl.className = "card-actions";
+    if (safePhotoUrl) {
+      const thumb = document.createElement("img");
+      thumb.src = safePhotoUrl;
+      thumb.alt = "Miniature";
+      thumb.className = "card-thumbnail";
+      thumb.title = "Cliquer pour agrandir";
+      thumb.loading = "lazy";
+      thumb.addEventListener("error", () => {
+        thumb.style.display = "none";
+      });
+      thumb.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openPhotoModal(safePhotoUrl, photoTitle, safePageUrl);
+      });
+      actionsEl.appendChild(thumb);
+    }
+
+    bottom.append(sourcesEl, actionsEl);
+    card.appendChild(bottom);
 
     return card;
   }
@@ -497,10 +636,10 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // --- 9. Modal Photo ---
-  window.allbalOpenPhoto = (encodedUrl, encodedTitle, encodedPageUrl = "") => {
-    const url = sanitizeUrl(decodeURIComponent(encodedUrl));
-    const title = decodeURIComponent(encodedTitle);
-    const pageUrl = encodedPageUrl ? sanitizeUrl(decodeURIComponent(encodedPageUrl)) : "";
+  function openPhotoModal(rawUrl, rawTitle, rawPageUrl = "") {
+    const url = sanitizeUrl(rawUrl);
+    const title = String(rawTitle || "");
+    const pageUrl = rawPageUrl ? sanitizeUrl(rawPageUrl) : "";
     if (!url) return;
 
     modalImg.style.display = "none";
@@ -524,9 +663,9 @@ document.addEventListener("DOMContentLoaded", () => {
     modalImg.src = url;
     photoModal.style.display = "flex";
 
-    // Clic sur l'image elle-même : ouverture de l'image en pleine résolution dans un nouvel onglet
+    // Clic sur l'image elle-même : ouverture sécurisée en pleine résolution dans un nouvel onglet
     modalImg.onclick = () => {
-      window.open(url, "_blank");
+      window.open(url, "_blank", "noopener,noreferrer");
     };
 
     modalImg.onload = () => {
@@ -537,7 +676,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (modalSpinner) modalSpinner.style.display = "none";
       modalCaption.textContent = `${title} — (Image indisponible ou en cours de chargement)`;
     };
-  };
+  }
 
   function closePhotoModal() {
     photoModal.style.display = "none";

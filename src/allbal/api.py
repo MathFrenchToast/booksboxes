@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import os
+import socket
+import threading
+import time
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 from allbal.config import DEFAULT_LABEL, DEFAULT_LAT, DEFAULT_LON, DEFAULT_RADIUS_KM
 from allbal.db import (
@@ -38,6 +45,49 @@ ALLOWED_SCRAPE_HOSTS = {
     "boites-a-livres.fr",
 }
 
+ALLOWED_PHOTO_HOSTS = {
+    "www.boites-a-livres.fr",
+    "boites-a-livres.fr",
+    "upload.wikimedia.org",
+    "commons.wikimedia.org",
+    "boitesalivres.com",
+    "www.boitesalivres.com",
+    "boite.a.livres.zonelivre.fr",
+}
+
+MAX_PHOTO_HTML_BYTES = 1_048_576  # 1 Mo max pour le scraping HTML og:image
+MAX_SCRAPE_REDIRECTS = 2
+
+# Emprises autorisées pour la synchronisation distante (France métropolitaine + Corse + DROM)
+FRANCE_BOUNDING_BOXES: tuple[tuple[float, float, float, float], ...] = (
+    (41.0, 51.5, -5.5, 10.0),  # France métropolitaine + Corse
+    (15.7, 16.6, -61.9, -60.9),  # Guadeloupe
+    (14.3, 14.95, -61.3, -60.75),  # Martinique
+    (2.0, 5.9, -54.7, -51.5),  # Guyane
+    (-21.5, -20.8, 55.15, 55.9),  # La Réunion
+    (-13.1, -12.6, 44.95, 45.35),  # Mayotte
+)
+
+_SYNC_LOCK = threading.Lock()
+_SYNC_TIMESTAMPS: deque[float] = deque(maxlen=20)
+_SYNC_MAX_PER_MINUTE = 10
+
+
+class SyncZoneRequest(BaseModel):
+    """Payload de synchronisation d'une zone géographique à la demande."""
+
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lon: float = Field(..., ge=-180.0, le=180.0)
+    radius_km: float = Field(DEFAULT_RADIUS_KM, ge=0.5, le=50.0)
+
+
+def is_within_france_territory(lat: float, lon: float) -> bool:
+    """Vérifie que les coordonnées appartiennent à l'emprise France métropolitaine ou DROM."""
+    return any(
+        min_lat <= lat <= max_lat and min_lon <= lon <= max_lon
+        for min_lat, max_lat, min_lon, max_lon in FRANCE_BOUNDING_BOXES
+    )
+
 
 def is_safe_http_url(url: str) -> bool:
     """Vérifie qu'une URL utilise un schéma HTTP(S) valide et possède un hôte."""
@@ -57,6 +107,43 @@ def is_allowed_scrape_url(url: str) -> bool:
         return False
 
 
+def is_allowed_photo_url(url: str) -> bool:
+    """Vérifie qu'une URL d'image extraite (og:image) utilise HTTPS sur un domaine autorisé."""
+    try:
+        parsed = urlparse(url)
+        return parsed.scheme == "https" and parsed.hostname in ALLOWED_PHOTO_HOSTS
+    except ValueError:
+        return False
+
+
+def is_public_hostname(hostname: str) -> bool:
+    """Résout le nom d'hôte et rejette toute IP privée, loopback, link-local ou non globale."""
+    try:
+        addr_infos = socket.getaddrinfo(hostname, None)
+    except OSError:
+        return False
+
+    if not addr_infos:
+        return False
+
+    for info in addr_infos:
+        raw_ip = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return False
+        if (
+            not ip_obj.is_global
+            or ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+        ):
+            return False
+    return True
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Initialise la structure de base au démarrage
@@ -73,13 +160,43 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["GET", "HEAD", "OPTIONS"],
-    allow_headers=["*"],
-)
+_cors_origins = [
+    origin.strip()
+    for origin in os.environ.get("ALLBAL_CORS_ORIGINS", "").split(",")
+    if origin.strip()
+]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "HEAD", "OPTIONS"],
+        allow_headers=["Accept", "Content-Type"],
+    )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    """Ajoute les en-têtes de sécurité HTTP (défense en profondeur)."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault(
+        "Permissions-Policy", "geolocation=(self), camera=(), microphone=()"
+    )
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; "
+        "script-src 'self' https://unpkg.com; "
+        "style-src 'self' 'unsafe-inline' https://unpkg.com https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "img-src 'self' data: https:; "
+        "connect-src 'self' https://api-adresse.data.gouv.fr; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'",
+    )
+    return response
 
 
 @app.get("/api/config")
@@ -91,6 +208,52 @@ def get_public_config() -> dict[str, Any]:
         "default_label": DEFAULT_LABEL,
         "default_radius_km": DEFAULT_RADIUS_KM,
     }
+
+
+@app.post("/api/sync-zone")
+def sync_zone_endpoint(payload: SyncZoneRequest) -> dict[str, Any]:
+    """Synchronise à la demande les sources distantes sur une zone France/DROM (sérialisé + rate-limité)."""
+    if not is_within_france_territory(payload.lat, payload.lon):
+        return {
+            "synced": False,
+            "zone_cached": False,
+            "skipped_reason": "out_of_coverage",
+        }
+
+    with _SYNC_LOCK:
+        conn = get_connection(DEFAULT_DB_PATH)
+        try:
+            min_lat, max_lat, min_lon, max_lon = bbox_from_radius(
+                payload.lat, payload.lon, max(payload.radius_km, 10.0)
+            )
+            # Double-checked locking : ne rien requêter si déjà synchronisé
+            if is_zone_cached(conn, "boitesalivres_com", min_lat, max_lat, min_lon, max_lon):
+                return {"synced": False, "zone_cached": True}
+
+            now = time.monotonic()
+            while _SYNC_TIMESTAMPS and now - _SYNC_TIMESTAMPS[0] > 60.0:
+                _SYNC_TIMESTAMPS.popleft()
+            if len(_SYNC_TIMESTAMPS) >= _SYNC_MAX_PER_MINUTE:
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "Trop de synchronisations distantes, réessayez plus tard."},
+                )
+
+            _SYNC_TIMESTAMPS.append(now)
+            sync_res = sync_geographic_zone(
+                conn, payload.lat, payload.lon, radius_km=payload.radius_km
+            )
+            if sync_res["boitesalivres_fetched"] > 0 or sync_res["zonelivre_enriched"] > 0:
+                run_deduplication(conn)
+
+            return {
+                "synced": True,
+                "zone_cached": False,
+                "boitesalivres_fetched": sync_res["boitesalivres_fetched"],
+                "zonelivre_enriched": sync_res["zonelivre_enriched"],
+            }
+        finally:
+            conn.close()
 
 
 @app.get("/api/bookcases")
@@ -112,19 +275,13 @@ def get_bookcases_near(
     ),
     sources: str | None = Query(None, description="Filtre par sources séparées par une virgule"),
     has_photo: bool | None = Query(None, description="Filtrer uniquement les boîtes avec photo"),
-    sync: bool = Query(True, description="Synchronise automatiquement la zone si non en cache"),
     limit: int = Query(500, ge=1, le=2000),
 ) -> dict[str, Any]:
-    """Recherche les boîtes à livres dans un périmètre donné autour d'un point GPS."""
+    """Recherche en lecture seule les boîtes à livres dans un périmètre donné autour d'un point GPS."""
     conn = get_connection(DEFAULT_DB_PATH)
     try:
         min_lat, max_lat, min_lon, max_lon = bbox_from_radius(lat, lon, max(radius_km, 10.0))
         cached = is_zone_cached(conn, "boitesalivres_com", min_lat, max_lat, min_lon, max_lon)
-
-        if sync and not cached:
-            sync_res = sync_geographic_zone(conn, lat, lon, radius_km=radius_km)
-            if sync_res["boitesalivres_fetched"] > 0 or sync_res["zonelivre_enriched"] > 0:
-                run_deduplication(conn)
 
         sources_list = [s.strip() for s in sources.split(",") if s.strip()] if sources else None
         items = search_within_radius(
@@ -263,24 +420,70 @@ def get_bookcase_photo(bookcase_id: int):
             return Response(status_code=404)
 
         try:
+            current_url = photo_url
+            html_body: str | None = None
+
             with httpx.Client(
                 timeout=5.0,
-                headers={"User-Agent": "AllBAL/0.1 (+https://github.com/allbal)"},
+                follow_redirects=False,
+                headers={
+                    "User-Agent": "AllBAL/0.1 (+https://github.com/MathFrenchToast/booksboxes)"
+                },
             ) as client:
-                resp = client.get(photo_url, follow_redirects=True)
-                if resp.status_code == 200:
-                    soup = BeautifulSoup(resp.text, "html.parser")
-                    meta_og = soup.find("meta", property="og:image")
-                    if meta_og and meta_og.get("content"):
-                        direct_url = str(meta_og["content"]).strip()
-                        if is_safe_http_url(direct_url):
-                            # Mettre à jour en cache local SQLite
-                            with conn:
-                                conn.execute(
-                                    "UPDATE bookcases SET photo_url = ? WHERE id = ?;",
-                                    (direct_url, bookcase_id),
+                for _ in range(MAX_SCRAPE_REDIRECTS + 1):
+                    parsed_cur = urlparse(current_url)
+                    if not is_allowed_scrape_url(current_url) or not parsed_cur.hostname:
+                        return Response(status_code=404)
+                    if not is_public_hostname(parsed_cur.hostname):
+                        logger.warning(
+                            "Requête sortante bloquée vers un hôte non public: %s",
+                            parsed_cur.hostname,
+                        )
+                        return Response(status_code=404)
+
+                    with client.stream("GET", current_url) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            location = resp.headers.get("location")
+                            if not location:
+                                return Response(status_code=404)
+                            current_url = urljoin(current_url, location)
+                            continue
+
+                        if resp.status_code != 200:
+                            return Response(status_code=404)
+
+                        content_type = resp.headers.get("content-type", "").lower()
+                        if "text/html" not in content_type:
+                            return Response(status_code=404)
+
+                        chunks: list[bytes] = []
+                        total_bytes = 0
+                        for chunk in resp.iter_bytes(chunk_size=16_384):
+                            total_bytes += len(chunk)
+                            if total_bytes > MAX_PHOTO_HTML_BYTES:
+                                logger.warning(
+                                    "Réponse HTML trop volumineuse (> %d octets) pour la boîte %s",
+                                    MAX_PHOTO_HTML_BYTES,
+                                    bookcase_id,
                                 )
-                            return RedirectResponse(url=direct_url, status_code=307)
+                                return Response(status_code=404)
+                            chunks.append(chunk)
+                        html_body = b"".join(chunks).decode("utf-8", errors="replace")
+                        break
+
+            if html_body:
+                soup = BeautifulSoup(html_body, "html.parser")
+                meta_og = soup.find("meta", property="og:image")
+                if meta_og and meta_og.get("content"):
+                    direct_url = str(meta_og["content"]).strip()
+                    if is_allowed_photo_url(direct_url):
+                        # Mettre à jour en cache local SQLite
+                        with conn:
+                            conn.execute(
+                                "UPDATE bookcases SET photo_url = ? WHERE id = ?;",
+                                (direct_url, bookcase_id),
+                            )
+                        return RedirectResponse(url=direct_url, status_code=307)
         except httpx.HTTPError as exc:
             logger.debug("Impossible de résoudre la photo pour la boîte %s: %s", bookcase_id, exc)
 

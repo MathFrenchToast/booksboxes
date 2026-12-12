@@ -30,6 +30,7 @@ data/*.sqlite3
 .coverage
 htmlcov/
 coverage.xml
+.audit-report/
 
 # Secrets et variables d'environnement locales
 .env

@@ -42,11 +42,22 @@ spec:
       imagePullSecrets:
         - name: ghcr-secret
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
         fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: allbal
           image: ghcr.io/mathfrenchtoast/booksboxes:latest
           imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - containerPort: 8000
               name: http
@@ -65,6 +76,8 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /app/data
+            - name: tmp
+              mountPath: /tmp
           resources:
             requests:
               cpu: 50m
@@ -94,6 +107,9 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: allbal-data-pvc
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
 ---
 # 3. Service interne ClusterIP
 apiVersion: v1
@@ -110,10 +126,10 @@ spec:
       targetPort: http
       protocol: TCP
 ---
-# 4. Middleware Traefik BasicAuth (équivalent .htaccess)
+# 4. Middlewares Traefik : BasicAuth (équivalent .htaccess) + RateLimit
 # Le Secret 'allbal-basic-auth-secret' se crée une seule fois via :
 # kubectl -n allbal create secret generic allbal-basic-auth-secret \
-#   --from-literal=users="$(htpasswd -nb VOTRE_USER 'VOTRE_MOT_DE_PASSE')"
+#   --from-literal=users="$(htpasswd -nbB VOTRE_USER 'VOTRE_MOT_DE_PASSE')"
 apiVersion: traefik.io/v1alpha1
 kind: Middleware
 metadata:
@@ -123,6 +139,17 @@ spec:
   basicAuth:
     secret: allbal-basic-auth-secret
     realm: "AllBAL Restricted Access"
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: allbal-rate-limit
+  namespace: allbal
+spec:
+  rateLimit:
+    average: 30
+    period: 1s
+    burst: 60
 ---
 # 5. Gateway API + Cert-Manager TLS (adapter le domaine et l'email dans votre overlay privé)
 apiVersion: cert-manager.io/v1
@@ -173,7 +200,14 @@ spec:
       hostname: "bal.example.com"
       allowedRoutes:
         namespaces:
-          from: All
+          from: Selector
+          selector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values:
+                  - allbal
+                  - traefik
     - name: https
       port: 8443
       protocol: HTTPS
@@ -186,9 +220,37 @@ spec:
             name: allbal-gateway-tls-secret
       allowedRoutes:
         namespaces:
-          from: All
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: allbal
 ---
-# 6. HTTPRoute avec filtre BasicAuth
+# 6a. Redirection HTTP -> HTTPS stricte (évite toute transmission BasicAuth en clair)
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: allbal-http-redirect
+  namespace: allbal
+  labels:
+    app: allbal
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: allbal-gateway
+      namespace: traefik
+      sectionName: http
+  hostnames:
+    - "bal.example.com"
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            port: 443
+            statusCode: 301
+---
+# 6b. HTTPRoute HTTPS uniquement avec filtres BasicAuth et RateLimit
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -202,6 +264,7 @@ spec:
       kind: Gateway
       name: allbal-gateway
       namespace: traefik
+      sectionName: https
   hostnames:
     - "bal.example.com"
   rules:
@@ -210,6 +273,11 @@ spec:
             type: PathPrefix
             value: /
       filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: traefik.io
+            kind: Middleware
+            name: allbal-rate-limit
         - type: ExtensionRef
           extensionRef:
             group: traefik.io

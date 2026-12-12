@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from typing import Any
 
@@ -10,6 +11,8 @@ import httpx
 from allbal.db import bbox_from_radius, is_zone_cached, record_zone_fetch
 from allbal.ingest.base import USER_AGENT
 from allbal.ingest.zonelivre import enrich_zonelivre_zone
+
+logger = logging.getLogger(__name__)
 
 BOITESALIVRES_BOXES_URL = "https://boitesalivres.com/api/boxes.php"
 
@@ -89,7 +92,8 @@ def fetch_boitesalivres_zone(
             resp = client.get(BOITESALIVRES_BOXES_URL, params=params)
             resp.raise_for_status()
             data = resp.json()
-    except Exception:
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Échec de synchronisation boitesalivres.com: %s", exc)
         return 0
 
     if not data.get("success") or not isinstance(data.get("data"), list):

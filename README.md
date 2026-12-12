@@ -22,7 +22,7 @@ Voici les sites inventoriés pour constituer la méta-base coopérative :
 
 ### 1. Prérequis et installation
 
-Le projet requiert **Python 3.11+** et utilise [`uv`](https://docs.astral.sh/uv/) (ou `pip` standard).
+Le projet requiert **Python 3.12+** et utilise [`uv`](https://docs.astral.sh/uv/) (ou `pip` standard).
 
 Avec **uv** (recommandé) :
 ```bash

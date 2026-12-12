@@ -19,23 +19,31 @@ from allbal.deduplicate import run_deduplication
 def test_static_files_served():
     """Vérifie que index.html, style.css et app.js sont bien servis par FastAPI."""
     with TestClient(app) as client:
-        # 1. Page d'accueil index.html
+        # 1. Page d'accueil index.html + en-têtes de sécurité + SRI
         res_index = client.get("/")
         assert res_index.status_code == 200
         assert "AllBAL" in res_index.text
         assert "leaflet" in res_index.text.lower()
         assert "app.js" in res_index.text
+        assert 'integrity="sha384-' in res_index.text
+        assert res_index.headers.get("x-content-type-options") == "nosniff"
+        assert res_index.headers.get("x-frame-options") == "DENY"
+        assert "script-src 'self' https://unpkg.com" in res_index.headers.get(
+            "content-security-policy", ""
+        )
+        assert "access-control-allow-origin" not in res_index.headers
 
         # 2. Feuille de styles CSS
         res_css = client.get("/style.css")
         assert res_css.status_code == 200
         assert "--primary" in res_css.text
 
-        # 3. Script JS applicatif
+        # 3. Script JS applicatif (zéro onclick inline)
         res_js = client.get("/app.js")
         assert res_js.status_code == 200
         assert "api-adresse.data.gouv.fr" in res_js.text
         assert "L.map" in res_js.text
+        assert "onclick=" not in res_js.text
 
 
 def test_api_endpoints_with_mocked_db():
@@ -88,14 +96,13 @@ def test_api_endpoints_with_mocked_db():
                 assert data_stats["total_raw_records"] == 1
                 assert data_stats["bookcases_with_photo"] == 1
 
-                # 2. /api/bookcases (sans sync distante pour le test unitaire)
+                # 2. /api/bookcases (lecture seule)
                 res_search = client.get(
                     "/api/bookcases",
                     params={
                         "lat": 48.8560,
                         "lon": 2.3520,
                         "radius_km": 2.0,
-                        "sync": "false",
                     },
                 )
                 assert res_search.status_code == 200
@@ -151,10 +158,23 @@ def test_api_endpoints_with_mocked_db():
                 )
                 assert res_invalid_coords.status_code == 422
 
+                # 8. POST /api/sync-zone hors France/DROM -> ignoré sans appel sortant
+                res_out_of_fr = client.post(
+                    "/api/sync-zone", json={"lat": 40.7128, "lon": -74.0060, "radius_km": 10.0}
+                )
+                assert res_out_of_fr.status_code == 200
+                assert res_out_of_fr.json()["skipped_reason"] == "out_of_coverage"
+
 
 def test_security_url_validators():
-    """Vérifie les garde-fous anti-XSS et anti-SSRF sur les URLs de photos."""
-    from allbal.api import is_allowed_scrape_url, is_safe_http_url
+    """Vérifie les garde-fous anti-XSS, anti-SSRF, anti-Open-Redirect et emprise territoriale."""
+    from allbal.api import (
+        is_allowed_photo_url,
+        is_allowed_scrape_url,
+        is_public_hostname,
+        is_safe_http_url,
+        is_within_france_territory,
+    )
 
     assert is_safe_http_url("https://www.boites-a-livres.fr/image/123.jpg")
     assert not is_safe_http_url("javascript:alert(1)")
@@ -165,6 +185,19 @@ def test_security_url_validators():
     assert not is_allowed_scrape_url("http://127.0.0.1:8000/admin")
     assert not is_allowed_scrape_url("http://169.254.169.254/latest/meta-data/")
     assert not is_allowed_scrape_url("https://evil.example.com/s/10138")
+
+    assert is_allowed_photo_url("https://www.boites-a-livres.fr/image/123.jpg")
+    assert is_allowed_photo_url("https://upload.wikimedia.org/wikipedia/commons/a/ab/bal.jpg")
+    assert not is_allowed_photo_url("http://www.boites-a-livres.fr/image/123.jpg")
+    assert not is_allowed_photo_url("https://evil.example.com/phish.jpg")
+
+    assert not is_public_hostname("127.0.0.1")
+    assert not is_public_hostname("169.254.169.254")
+    assert not is_public_hostname("10.0.0.1")
+
+    assert is_within_france_territory(48.8566, 2.3522)  # Paris
+    assert is_within_france_territory(-20.882, 55.450)  # La Réunion
+    assert not is_within_france_territory(40.7128, -74.0060)  # New York
 
 
 def test_find_free_port():

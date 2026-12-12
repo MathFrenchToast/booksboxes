@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,8 @@ from typing import Any
 import httpx
 
 from allbal.ingest.base import DEFAULT_RAW_DIR, USER_AGENT, download_cached
+
+logger = logging.getLogger(__name__)
 
 ZONELIVRE_MARKERS_URL = (
     "https://boite.a.livres.zonelivre.fr/wp-json/geodir/v2/markers?post_type=gd_place"
@@ -133,7 +136,8 @@ def enrich_zonelivre_zone(
             resp = client.get(url)
             resp.raise_for_status()
             items = resp.json()
-    except Exception:
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Échec d'enrichissement zonelivre.fr (%d fiches): %s", len(ids), exc)
         return 0
 
     enriched_count = 0

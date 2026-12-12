@@ -52,7 +52,7 @@ def bbox_from_radius(lat: float, lon: float, radius_km: float) -> tuple[float, f
 
 
 def get_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
-    """Ouvre une connexion SQLite avec row_factory sqlite3.Row et active les clés étrangères."""
+    """Ouvre une connexion SQLite avec WAL, busy_timeout et clés étrangères activées."""
     if db_path is None:
         db_path = DEFAULT_DB_PATH
     if isinstance(db_path, str) and db_path != ":memory:":
@@ -60,11 +60,14 @@ def get_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
 
     if isinstance(db_path, Path):
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_path))
+        conn = sqlite3.connect(str(db_path), timeout=10.0)
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
     else:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=10.0)
 
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000;")
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
@@ -172,9 +175,17 @@ def record_zone_fetch(
     max_lat: float,
     min_lon: float,
     max_lon: float,
+    retention_days: int = 30,
 ) -> None:
-    """Enregistre qu'une zone géographique vient d'être synchronisée."""
+    """Enregistre qu'une zone géographique vient d'être synchronisée et purge les entrées expirées."""
     with conn:
+        conn.execute(
+            """
+            DELETE FROM fetched_zones
+            WHERE julianday('now') - julianday(fetched_at) > ?;
+            """,
+            (retention_days,),
+        )
         conn.execute(
             """
             INSERT INTO fetched_zones (source_name, min_lat, max_lat, min_lon, max_lon)
@@ -209,6 +220,11 @@ def search_within_radius(
 
     if has_photo:
         query += " AND b.photo_url IS NOT NULL AND b.photo_url != ''"
+
+    # Borne de sécurité SQL avant affinage Haversine en mémoire
+    sql_cap = max(limit * 5, 5000)
+    query += " LIMIT ?"
+    params.append(sql_cap)
 
     rows = conn.execute(query, params).fetchall()
 

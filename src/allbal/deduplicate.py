@@ -25,24 +25,16 @@ def run_deduplication(
     merge_radius_m: float = DEFAULT_MERGE_RADIUS_METERS,
     clear_existing: bool = True,
 ) -> dict[str, int]:
-    """Exécute la déduplication et fusion spatiale de tous les enregistrements bruts."""
-    with conn:
-        if clear_existing:
-            conn.execute("DELETE FROM bookcase_sources;")
-            conn.execute("DELETE FROM bookcases_rtree;")
-            conn.execute("DELETE FROM bookcases;")
-
-        # Récupération de tous les enregistrements bruts avec requête statique
-        raw_rows = conn.execute(
-            """
-            SELECT id, source_name, source_id, lat, lon, title, address,
-                   postcode, city, description, photo_url, status, source_url
-            FROM raw_records
-            ORDER BY id ASC;
-            """
-        ).fetchall()
-
-    # Tri par priorité de source puis par identifiant
+    """Exécute la déduplication et fusion spatiale de tous les enregistrements bruts en une transaction atomique."""
+    # 1. Lecture et tri hors transaction d'écriture pour minimiser la durée du verrou
+    raw_rows = conn.execute(
+        """
+        SELECT id, source_name, source_id, lat, lon, title, address,
+               postcode, city, description, photo_url, status, source_url
+        FROM raw_records
+        ORDER BY id ASC;
+        """
+    ).fetchall()
     raw_rows.sort(key=lambda r: (SOURCE_PRIORITY_RANK.get(r["source_name"], 99), r["id"]))
 
     delta_deg = merge_radius_m / 111_000.0  # Marge d'approximation pour la BBox R*Tree
@@ -50,7 +42,18 @@ def run_deduplication(
     total_processed = 0
     merged_count = 0
 
-    with conn:
+    # 2. Purge + réinsertion dans UNE SEULE transaction atomique (BEGIN IMMEDIATE)
+    started_tx = False
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE;")
+        started_tx = True
+
+    try:
+        if clear_existing:
+            conn.execute("DELETE FROM bookcase_sources;")
+            conn.execute("DELETE FROM bookcases_rtree;")
+            conn.execute("DELETE FROM bookcases;")
+
         for r in raw_rows:
             raw_id = r["id"]
             src_name = r["source_name"]
@@ -183,6 +186,13 @@ def run_deduplication(
                     """,
                     (new_b_id, raw_id),
                 )
+
+        if started_tx:
+            conn.commit()
+    except Exception:
+        if started_tx:
+            conn.rollback()
+        raise
 
     multi_source_count = conn.execute(
         "SELECT COUNT(*) FROM bookcases WHERE source_count > 1;"
